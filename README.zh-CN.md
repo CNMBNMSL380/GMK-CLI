@@ -9,7 +9,7 @@
 | 文件 | 职责 |
 |---|---|
 | `gmk_events.py` | GMS2 事件编号（`eventType` / `eventNum`）→ 语义名与事件文件名 stem |
-| `gmk_index.py` | 工程发现（向上找唯一 `*.yyp`）、`.yy` 读取、GML 去注释/函数与构造函数扫描、引用检索 |
+| `gmk_index.py` | 工程发现（向上找唯一 `*.yyp`）、`.yy` 读取、GML 去注释/字符串（含 GML 2026 模板字符串 `$"..."` / `$'...'`）、函数与构造函数扫描、引用检索 |
 | `gmk_query.py` | 五类资源查询 + 关键词搜索，文本与 JSON 两种渲染 |
 | `gmk_cli.py` | 命令行入口，附带 `compile` / `run` / `manual` 透传给 `gm-cli` |
 | `gmk_mcp.py` | MCP（JSON-RPC 2.0，按行 stdio）服务端 |
@@ -69,7 +69,8 @@ python gmk_cli.py search turn
 | `--detail` | 引用展开完整代码行（隐含 `--refs`，受 `--limit` 限制） |
 | `--json` | 输出结构化 JSON |
 
-`search --type` 可选 `script` / `ctor` / `object` / `sound` / `sprite`（不填为全部）。
+`search --type` 可选 `script` / `ctor` / `object` / `sound` / `sprite`（不填为全部，并同时包含资源名与内部构造函数名不同的构造函数）。
+当脚本资源名与内部唯一构造函数名不同时，`ctor <资源名>` 与 `ctor <构造函数名>` 均可命中，并输出 `asset: <资源名> (differs from constructor name)` 提示。
 查询失败（资源不存在、实际为构造函数而非普通脚本等）打印 `error: ...` 到 stderr 并以退出码 1 结束，相近名称会给出 `did you mean` 提示。
 
 ### gm-cli 透传
@@ -88,7 +89,7 @@ python gmk_cli.py manual read surface_reset_target
 - `Alarm`（2）→ `Alarm0`、`Alarm1`… 文件 `Alarm_0.gml`…
 - `Draw`（8）：0 → `Draw`，64 → `DrawGUI`，72 → `DrawBegin`，73 → `DrawEnd`，74 → `DrawGUIBegin`，75 → `DrawGUIEnd`，76 → `PreDraw`，77 → `PostDraw`
 - `Other`（7）：0 → `OutsideRoom`，2 → `GameStart`，3 → `GameEnd`，4 → `RoomStart`，5 → `RoomEnd`，7 → `AnimationEnd`，10..25 → `UserEvent0..15`，62 → `AsyncHTTP`，76 → `BroadcastMessage`
-- `Collision`（4）：优先用 `.yy` 的 `collisionObjectId` 输出 `Collision_<目标物体名>`；取不到目标名时回退 `EventType4_{N} (unknown)`
+- `Collision`（4）：优先用 `.yy` 的 `collisionObjectId` 输出 `Collision_<目标物体名>`（文件查找顺序：`Collision_<obj>.gml` → `Collision_<num>.gml` → 排序后的未分配 `Collision_*.gml`）；取不到目标名时回退 `EventType4_{N} (unknown)`
 - 其余未映射编号按类别回退显示：`Create_{N}`、`Destroy_{N}`、`CleanUp_{N}`、`Alarm_{N}`、`Step_{N}`、`Draw_{N}`、`Other_{N}` 或 `EventType{eventType}_{N}`，并附带 ` (unknown)`，不猜测语义
 
 `object` 还会输出 `inherited events` 一行：列出祖先物体上已有、但当前物体未覆写的确定英文事件名及其最近来源祖先，例如 `Step(obj_enemy), Draw(obj_enemy)`。`folder` 字段已去掉 `folders/` 前缀与 `.yy` 后缀。`sound` 文本输出隐藏空值/默认可选项（`exportDir`、`preload=False`、空 `audioGroup`），保留 `file` / `duration` / `sampleRate` / `bitDepth` / `channelFormat` / `compression` / `quality` / `conversionMode` / `volume` 等关键字段。

@@ -9,7 +9,7 @@ A read-only, zero-dependency (pure Python 3.10+ stdlib) GameMaker Studio 2 / Gam
 | File | Responsibility |
 |---|---|
 | `gmk_events.py` | GMS2 event descriptors (`eventType` / `eventNum`) → semantic names and event GML filename stems |
-| `gmk_index.py` | Project discovery (searches upward for a unique `*.yyp`), `.yy` loading, GML comment stripping, function/constructor scanning, reference lookup |
+| `gmk_index.py` | Project discovery (searches upward for a unique `*.yyp`), `.yy` loading, GML comment/string stripping (including GML 2026 template strings `$"..."` / `$'...'`), function/constructor scanning, reference lookup |
 | `gmk_query.py` | Queries for 5 resource kinds + keyword search, with text and JSON renderers |
 | `gmk_cli.py` | CLI entry point, with `compile` / `run` / `manual` pass-through to native `gm-cli` |
 | `gmk_mcp.py` | MCP server (JSON-RPC 2.0, line-delimited stdio) |
@@ -69,7 +69,8 @@ With `--json`: default output contains only `reference_total` / `reference_file_
 | `--detail` | Expand full reference code lines (implies `--refs`, capped by `--limit`) |
 | `--json` | Emit structured JSON output |
 
-`search --type` accepts `script` / `ctor` / `object` / `sound` / `sprite` (omit to search all).
+`search --type` accepts `script` / `ctor` / `object` / `sound` / `sprite` (omit to search all, including constructors whose name differs from their script asset name).
+When a script asset name differs from its sole internal constructor name, both `ctor <assetName>` and `ctor <ctorName>` resolve, and the output includes `asset: <assetName> (differs from constructor name)`.
 On query errors (missing asset, asset is a constructor instead of a script, etc.), `error: ...` is printed to `stderr` with exit code `1`, and close matches include a `did you mean` hint.
 
 ### `gm-cli` Pass-Through
@@ -88,7 +89,7 @@ python gmk_cli.py manual read surface_reset_target
 - `Alarm` (2) → `Alarm0`, `Alarm1`, …; files `Alarm_0.gml`, …
 - `Draw` (8): `0` → `Draw`, `64` → `DrawGUI`, `72` → `DrawBegin`, `73` → `DrawEnd`, `74` → `DrawGUIBegin`, `75` → `DrawGUIEnd`, `76` → `PreDraw`, `77` → `PostDraw`
 - `Other` (7): `0` → `OutsideRoom`, `2` → `GameStart`, `3` → `GameEnd`, `4` → `RoomStart`, `5` → `RoomEnd`, `7` → `AnimationEnd`, `10..25` → `UserEvent0..15`, `62` → `AsyncHTTP`, `76` → `BroadcastMessage`
-- `Collision` (4): uses `collisionObjectId` from `.yy` to emit `Collision_<targetObjectName>`; falls back to `EventType4_{N} (unknown)` when no target name is available
+- `Collision` (4): uses `collisionObjectId` from `.yy` to emit `Collision_<targetObjectName>` (file resolution order: `Collision_<obj>.gml` → `Collision_<num>.gml` → sorted unassigned `Collision_*.gml`); falls back to `EventType4_{N} (unknown)` when no target name is available
 - Unmapped event numbers fall back by category without guessing semantics: `Create_{N}`, `Destroy_{N}`, `CleanUp_{N}`, `Alarm_{N}`, `Step_{N}`, `Draw_{N}`, `Other_{N}`, or `EventType{eventType}_{N}`, displayed with ` (unknown)`
 
 `object` output also includes an `inherited events` line listing deterministic event names defined on ancestor objects that are not overridden by the current object, along with their nearest source ancestor (e.g. `Step(obj_enemy), Draw(obj_enemy)`). The `folder` field strips the `folders/` prefix and `.yy` suffix. `sound` text output omits empty/default optional fields (`exportDir`, `preload=False`, empty `audioGroup`) while showing key fields such as `file`, `duration`, `sampleRate`, `bitDepth`, `channelFormat`, `compression`, `quality`, `conversionMode`, and `volume`.
