@@ -1,97 +1,101 @@
-# gmk_cli — 通用 GMS2 资源查询器
+# gmk_cli — Generic GMS2 Resource Query Tool
 
-只读、零依赖（纯 Python 3.10+ 标准库）的 GameMaker Studio 2 工程资源查询工具，提供命令行（`gmk_cli.py`）与 MCP stdio 服务（`gmk_mcp.py`）两种入口。不写入任何工程文件，不含任何具体项目的硬编码，可直接拷到任意 GMS2 工程使用。
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-## 文件
+A read-only, zero-dependency (pure Python 3.10+ stdlib) GameMaker Studio 2 / GameMaker 2026 project resource query tool. It provides both a CLI (`gmk_cli.py`) and an MCP stdio server (`gmk_mcp.py`). It never writes to any project files and contains no project-specific hardcoding — drop it into any GMS2 project and use it directly.
 
-| 文件 | 职责 |
+## Files
+
+| File | Responsibility |
 |---|---|
-| `gmk_events.py` | GMS2 事件编号（eventType / eventNum）→ 语义名与事件文件名 |
-| `gmk_index.py` | 工程发现（向上找唯一 `*.yyp`）、`.yy` 读取、GML 去注释/函数与构造函数扫描、引用检索 |
-| `gmk_query.py` | 五类资源查询 + 关键词搜索，文本与 JSON 两种渲染 |
-| `gmk_cli.py` | 命令行入口，附带 `compile` / `run` / `manual` 透传给 `gm-cli` |
-| `gmk_mcp.py` | MCP（JSON-RPC 2.0，按行 stdio）服务端 |
+| `gmk_events.py` | GMS2 event descriptors (`eventType` / `eventNum`) → semantic names and event GML filename stems |
+| `gmk_index.py` | Project discovery (searches upward for a unique `*.yyp`), `.yy` loading, GML comment stripping, function/constructor scanning, reference lookup |
+| `gmk_query.py` | Queries for 5 resource kinds + keyword search, with text and JSON renderers |
+| `gmk_cli.py` | CLI entry point, with `compile` / `run` / `manual` pass-through to native `gm-cli` |
+| `gmk_mcp.py` | MCP server (JSON-RPC 2.0, line-delimited stdio) |
 | `LICENSE` | Apache-2.0 |
 
-## 命令行用法
+## CLI Usage
 
-在工程目录（或任意子目录）下运行，自动向上查找唯一 `*.yyp`；也可用 `--project <目录>` 指定。
+Run from a project directory (or any subdirectory) to automatically locate the unique `*.yyp` upward, or pass `--project <dir>` explicitly.
 
-```bash
-# 脚本：函数签名、顶部注释、scripts / objects 引用计数
-python tools/gmk_cli/gmk_cli.py script MyScript
-
-# 构造函数：定义处、签名、继承链、子类、成员、new / is_instanceof / 继承引用计数
-python tools/gmk_cli/gmk_cli.py ctor MyBase
-
-# 物体：父链、子类、sprite、属性、事件（语义名/行数/event_inherited/父类同名事件）、继承事件、引用计数
-python tools/gmk_cli/gmk_cli.py object obj_example
-
-# 按文件折叠引用行号；再加 --detail 展开完整代码行
-python tools/gmk_cli/gmk_cli.py object obj_example --refs
-python tools/gmk_cli/gmk_cli.py object obj_example --refs --detail --limit 10
-
-# 打印某事件的 .gml 源码（语义名或文件名 stem 均可）
-python tools/gmk_cli/gmk_cli.py object obj_example --event Create
-python tools/gmk_cli/gmk_cli.py object obj_example --event UserEvent0
-
-# 音效 / 贴图
-python tools/gmk_cli/gmk_cli.py sound BGM_Example
-python tools/gmk_cli/gmk_cli.py sprite spr_example
-
-# 关键词搜索（毫秒级，默认最多 100 条）
-python tools/gmk_cli/gmk_cli.py search player --type object
-python tools/gmk_cli/gmk_cli.py search turn
-```
-
-### 引用输出三档
-
-| 模式 | 输出 |
-|---|---|
-| 默认 | 只输出计数汇总：`references: 53 hits in 5 files (use --refs to list)`；`ctor` 附 `[new=.., is_instanceof=.., inherits=.., other=..]` |
-| `--refs` | 按文件折叠行号（去重升序），如 `scripts/Foo/Foo.gml: 12, 40, 88`；`ctor` 先按 kind 分组 |
-| `--refs --detail` | 展开完整代码行，受 `--limit` 限制（`--detail` 单独给出时等价于 `--refs --detail`） |
-
-`--json` 下：默认只含 `reference_total` / `reference_file_total`；`refs` 为 `true` 时含 `references` 折叠条目（`file` / `count` / `lines`，`ctor` 另带 `kind`）；`detail` 为 `true` 时 `references` 为含 `code` 的完整明细。
-
-### 通用选项
-
-| 选项 | 说明 |
-|---|---|
-| `--project <dir>` | 指定工程目录（默认从当前目录向上找唯一 `*.yyp`） |
-| `--exclude <pat>` | 引用检索时跳过匹配路径/资源名，可重复；接受子串、通配或正则 |
-| `--limit <n>` | 列表上限（搜索默认 100，其余默认 30）；超出时明确提示未展示数量 |
-| `--refs` | 引用按文件折叠行号（默认只给计数汇总） |
-| `--detail` | 引用展开完整代码行（隐含 `--refs`，受 `--limit` 限制） |
-| `--json` | 输出结构化 JSON |
-
-`search --type` 可选 `script` / `ctor` / `object` / `sound` / `sprite`（不填为全部）。
-查询失败（资源不存在、无构造函数定义等）打印 `error: ...` 到 stderr 并以退出码 1 结束，相近名称会给出 `did you mean`。
-
-### gm-cli 透传
-
-`compile` / `run` / `manual` 会直接转调本机 `gm-cli`（先查 `PATH`，找不到再回退 `%APPDATA%\npm\gm-cli.cmd`），参数原样传递并透传退出码：
+If you copied this folder into a project subdirectory such as `tools/gmk_cli/`, replace `gmk_cli.py` below with `tools/gmk_cli/gmk_cli.py`.
 
 ```bash
-python tools/gmk_cli/gmk_cli.py compile
-python tools/gmk_cli/gmk_cli.py manual read surface_reset_target
+# Script: function signatures, leading comments, reference counts across scripts / objects
+python gmk_cli.py script MyScript
+
+# Constructor: definition, signature, inheritance chain, subclasses, members, new / is_instanceof / inherits reference counts
+python gmk_cli.py ctor MyBase
+
+# Object: parent chain, subclasses, sprite, properties, events (semantic name / line count / event_inherited / parent same event), inherited events, reference counts
+python gmk_cli.py object obj_example
+
+# Fold reference line numbers per file; add --detail to expand full source lines
+python gmk_cli.py object obj_example --refs
+python gmk_cli.py object obj_example --refs --detail --limit 10
+
+# Print an event's .gml source (accepts semantic name or filename stem)
+python gmk_cli.py object obj_example --event Create
+python gmk_cli.py object obj_example --event UserEvent0
+
+# Sound / Sprite
+python gmk_cli.py sound BGM_Example
+python gmk_cli.py sprite spr_example
+
+# Keyword search (millisecond-level, capped at 100 results by default)
+python gmk_cli.py search player --type object
+python gmk_cli.py search turn
 ```
 
-## 事件命名约定
+### Three-Tier Reference Output
 
-- `Step`(3)：0 → `Step`，1 → `StepBegin`，2 → `StepEnd`；文件 `Step_0.gml` / `Step_1.gml` / `Step_2.gml`
-- `Create`(0) → `Create_0.gml`，`Destroy`(1) → `Destroy_0.gml`，`CleanUp`(12) → `CleanUp_0.gml`
-- `Alarm`(2) → `Alarm0`、`Alarm1`… 文件 `Alarm_0.gml`…
-- `Draw`(8)：0 → `Draw`，64 → `DrawGUI`，72 → `DrawBegin`，73 → `DrawEnd`，74 → `DrawGUIBegin`，75 → `DrawGUIEnd`，76 → `PreDraw`，77 → `PostDraw`
-- `Other`(7)：0 → `OutsideRoom`，2 → `GameStart`，3 → `GameEnd`，4 → `RoomStart`，5 → `RoomEnd`，7 → `AnimationEnd`，10..25 → `UserEvent0..15`，62 → `AsyncHTTP`，76 → `BroadcastMessage`
-- `Collision`(4)：优先用 `.yy` 的 `collisionObjectId` 输出 `Collision_<目标物体名>`；取不到目标名时回退 `EventType4_{N} (unknown)`（本规则按 `.yy` 结构推导，尚未在含碰撞事件的工程上实测）
-- 其余编号一律回退显示 `Other_{N} (unknown)`，不猜测语义
+| Mode | Output |
+|---|---|
+| Default | Summary counts only: `references: 53 hits in 5 files (use --refs to list)`; `ctor` appends `[new=.., is_instanceof=.., inherits=.., other=..]` |
+| `--refs` | Line numbers folded per file (deduplicated, ascending), e.g. `scripts/Foo/Foo.gml: 12, 40, 88`; `ctor` groups by kind first |
+| `--refs --detail` | Full matching code lines, bounded by `--limit` (`--detail` implies `--refs`) |
 
-`object` 还会输出 `inherited events` 一行：列出祖先物体上已有、但当前物体未覆写的确定英文事件名及其最近来源祖先，例如 `Step(obj_enemy), Draw(obj_enemy)`。`folder` 字段已去掉 `folders/` 前缀与 `.yy` 后缀。`sound` 文本输出隐藏空值/默认值（`exportDir`、`preload=False`、空 `audioGroup`），保留 `file` / `duration` / `sampleRate` / `compression` / `volume` 等关键字段。
+With `--json`: default output contains only `reference_total` / `reference_file_total` (`ctor` also includes `reference_counts`); when `--refs` is set, `references` contains folded entries (`file` / `count` / `lines`, plus `kind` for `ctor`); when `--detail` is set, `references` contains full hit entries including `code`.
 
-## MCP 接入
+### Common Options
 
-`.mcp.json`（项目根或用户级）：
+| Option | Description |
+|---|---|
+| `--project <dir>` | Specify the project directory (default: search upward from cwd for a unique `*.yyp`) |
+| `--exclude <pat>` | Skip matching paths/resource names in reference scans (repeatable; accepts substring, prefix, or regex) |
+| `--limit <n>` | Max items shown (default 100 for `search`, 30 for others); reports how many items were omitted |
+| `--refs` | List reference line numbers folded per file (default: summary counts only) |
+| `--detail` | Expand full reference code lines (implies `--refs`, capped by `--limit`) |
+| `--json` | Emit structured JSON output |
+
+`search --type` accepts `script` / `ctor` / `object` / `sound` / `sprite` (omit to search all).
+On query errors (missing asset, asset is a constructor instead of a script, etc.), `error: ...` is printed to `stderr` with exit code `1`, and close matches include a `did you mean` hint.
+
+### `gm-cli` Pass-Through
+
+`compile` / `run` / `manual` are forwarded directly to the local `gm-cli` (checks `PATH` first, then falls back to `%APPDATA%\npm\gm-cli.cmd` / `.ps1` / `.bat` / `.exe` on Windows), passing arguments and exit code through unchanged:
+
+```bash
+python gmk_cli.py compile
+python gmk_cli.py manual read surface_reset_target
+```
+
+## Event Naming Conventions
+
+- `Step` (3): `0` → `Step`, `1` → `StepBegin`, `2` → `StepEnd`; files `Step_0.gml` / `Step_1.gml` / `Step_2.gml`
+- `Create` (0) → `Create_0.gml`, `Destroy` (1) → `Destroy_0.gml`, `CleanUp` (12) → `CleanUp_0.gml`
+- `Alarm` (2) → `Alarm0`, `Alarm1`, …; files `Alarm_0.gml`, …
+- `Draw` (8): `0` → `Draw`, `64` → `DrawGUI`, `72` → `DrawBegin`, `73` → `DrawEnd`, `74` → `DrawGUIBegin`, `75` → `DrawGUIEnd`, `76` → `PreDraw`, `77` → `PostDraw`
+- `Other` (7): `0` → `OutsideRoom`, `2` → `GameStart`, `3` → `GameEnd`, `4` → `RoomStart`, `5` → `RoomEnd`, `7` → `AnimationEnd`, `10..25` → `UserEvent0..15`, `62` → `AsyncHTTP`, `76` → `BroadcastMessage`
+- `Collision` (4): uses `collisionObjectId` from `.yy` to emit `Collision_<targetObjectName>`; falls back to `EventType4_{N} (unknown)` when no target name is available
+- Unmapped event numbers fall back by category without guessing semantics: `Create_{N}`, `Destroy_{N}`, `CleanUp_{N}`, `Alarm_{N}`, `Step_{N}`, `Draw_{N}`, `Other_{N}`, or `EventType{eventType}_{N}`, displayed with ` (unknown)`
+
+`object` output also includes an `inherited events` line listing deterministic event names defined on ancestor objects that are not overridden by the current object, along with their nearest source ancestor (e.g. `Step(obj_enemy), Draw(obj_enemy)`). The `folder` field strips the `folders/` prefix and `.yy` suffix. `sound` text output omits empty/default optional fields (`exportDir`, `preload=False`, empty `audioGroup`) while showing key fields such as `file`, `duration`, `sampleRate`, `bitDepth`, `channelFormat`, `compression`, `quality`, `conversionMode`, and `volume`.
+
+## MCP Integration
+
+Add to `.mcp.json` (project root or user-level), adjusting the path to `gmk_mcp.py` as needed:
 
 ```json
 {
@@ -105,10 +109,10 @@ python tools/gmk_cli/gmk_cli.py manual read surface_reset_target
 }
 ```
 
-暴露 6 个只读工具：`gmk_search`、`gmk_script_info`、`gmk_ctor_info`、`gmk_object_info`（可选 `event`）、`gmk_sound_info`、`gmk_sprite_info`。通用参数：`project_dir`、`exclude`（字符串数组）、`limit`、`refs`（布尔，折叠行号）、`detail`（布尔，完整代码行）、`format`（`text` / `json`）。工具错误以 `isError: true` 文本返回。
+Exposes 6 read-only tools: `gmk_search`, `gmk_script_info`, `gmk_ctor_info`, `gmk_object_info` (optional `event`), `gmk_sound_info`, and `gmk_sprite_info`. Common parameters: `project_dir`, `exclude` (string array), `limit`, `refs` (boolean, folded line numbers), `detail` (boolean, full code lines), `format` (`text` / `json`). Tool errors are returned as text with `isError: true`.
 
-服务进程按工程根目录缓存 `ProjectIndex`：每次调用核对 `.yyp` 的 `(mtime_ns, size)`，变化则整体重建；单个 `.gml` / `.yy` 修改按各自 `st_mtime_ns` 懒失效刷新，新增/删除的 `.gml` 每次引用扫描重新枚举。同一工程第二次查询为毫秒级。
+The server caches `ProjectIndex` per project root: every call checks the `.yyp` file's `(mtime_ns, size)` signature and rebuilds on change; individual `.gml` / `.yy` edits invalidate lazily by `st_mtime_ns`, and newly added or removed `.gml` files are re-enumerated on each reference scan. Repeat queries against the same project run in milliseconds.
 
-## 许可
+## License
 
-Apache-2.0，见 `LICENSE`。
+Apache-2.0 — see [LICENSE](LICENSE).
