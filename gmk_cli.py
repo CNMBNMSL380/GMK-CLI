@@ -152,7 +152,7 @@ def run_passthrough(cmd: str, args: list[str], project_dir: str | None = None) -
     if low.endswith(".cmd") or low.endswith(".bat"):
         argv = ["cmd", "/c", target, *argv]
     elif low.endswith(".ps1"):
-        shell = "powershell" if os.name == "nt" else "pwsh"
+        shell = (shutil.which("pwsh") or "powershell") if os.name == "nt" else "pwsh"
         argv = [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", target, *argv]
     cwd = None
     if project_dir:

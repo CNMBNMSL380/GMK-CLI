@@ -123,7 +123,13 @@ def load_yy(path: str | Path) -> dict:
 # GML lexical stripping (comments / strings blanked, line numbers preserved)
 # ---------------------------------------------------------------------------
 def strip_gml(text: str) -> str:
-    """Blank out comments and string literals while keeping offsets and newlines."""
+    """Blank out comments and string literals while keeping offsets and newlines.
+
+    Handles ``//``, ``/* */``, verbatim ``@"..."`` / ``@'...'``, regular
+    ``"..."`` / ``'...'``, and GML 2026 template strings ``$"...{expr}..."`` /
+    ``$'...{expr}...'`` (blanking literal text and outer ``{``/``}`` delimiters
+    while keeping interpolation expressions intact).
+    """
     out = list(text)
     n = len(text)
 
@@ -132,52 +138,91 @@ def strip_gml(text: str) -> str:
             if out[k] not in "\r\n":
                 out[k] = " "
 
-    i = 0
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            j = i + 2
-            while j < n and text[j] not in "\r\n":
-                j += 1
-            blank(i, j)
-            i = j
-        elif ch == "/" and nxt == "*":
-            j = i + 2
-            while j < n and not (text[j] == "*" and j + 1 < n and text[j + 1] == "/"):
-                j += 1
-            end = min(n, j + 2)
-            blank(i, end)
-            i = end
-        elif ch == "@" and nxt in ('"', "'"):
-            quote = nxt
-            j = i + 2
-            while j < n:
-                if text[j] == quote:
-                    if j + 1 < n and text[j + 1] == quote:
+    def scan_code(i: int, stop_on_rbrace: bool) -> int:
+        brace_depth = 0
+        while i < n:
+            ch = text[i]
+            nxt = text[i + 1] if i + 1 < n else ""
+            if ch == "/" and nxt == "/":
+                j = i + 2
+                while j < n and text[j] not in "\r\n":
+                    j += 1
+                blank(i, j)
+                i = j
+            elif ch == "/" and nxt == "*":
+                j = i + 2
+                while j < n and not (
+                    text[j] == "*" and j + 1 < n and text[j + 1] == "/"
+                ):
+                    j += 1
+                end = min(n, j + 2)
+                blank(i, end)
+                i = end
+            elif ch == "$" and nxt in ('"', "'"):
+                i = scan_template(i, nxt)
+            elif ch == "@" and nxt in ('"', "'"):
+                quote = nxt
+                j = i + 2
+                while j < n:
+                    if text[j] == quote:
+                        if j + 1 < n and text[j + 1] == quote:
+                            j += 2
+                            continue
+                        j += 1
+                        break
+                    j += 1
+                blank(i, j)
+                i = j
+            elif ch in ('"', "'"):
+                quote = ch
+                j = i + 1
+                while j < n:
+                    c = text[j]
+                    if c == "\\":
                         j += 2
                         continue
+                    if c == quote:
+                        j += 1
+                        break
                     j += 1
-                    break
-                j += 1
-            blank(i, j)
-            i = j
-        elif ch in ('"', "'"):
-            quote = ch
-            j = i + 1
-            while j < n:
-                c = text[j]
-                if c == "\\":
-                    j += 2
-                    continue
-                if c == quote:
-                    j += 1
-                    break
-                j += 1
-            blank(i, j)
-            i = j
-        else:
+                blank(i, j)
+                i = j
+            elif stop_on_rbrace and ch == "{":
+                brace_depth += 1
+                i += 1
+            elif stop_on_rbrace and ch == "}":
+                if brace_depth == 0:
+                    blank(i, i + 1)
+                    return i + 1
+                brace_depth -= 1
+                i += 1
+            else:
+                i += 1
+        return i
+
+    def scan_template(i: int, quote: str) -> int:
+        # Blank opening $" or $'
+        blank(i, i + 2)
+        i += 2
+        lit_start = i
+        while i < n:
+            ch = text[i]
+            if ch == "\\":
+                i = min(n, i + 2)
+                continue
+            if ch == quote:
+                blank(lit_start, i + 1)
+                return i + 1
+            if ch == "{":
+                blank(lit_start, i + 1)
+                i = scan_code(i + 1, stop_on_rbrace=True)
+                lit_start = i
+                continue
             i += 1
+        blank(lit_start, n)
+        return n
+
+    scan_code(0, stop_on_rbrace=False)
     return "".join(out)
 
 
@@ -187,8 +232,9 @@ _CONSTRUCTOR_KW = re.compile(r"\bconstructor\b")
 _STATIC_RE = re.compile(r"^static\s+(.+)$")
 _STATIC_FN_RE = re.compile(r"^function\s+([A-Za-z_]\w*)\s*\(")
 _STATIC_ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*)\s*=(?!=)\s*(.*)$")
-_INST_METHOD_RE = re.compile(r"^(?:this\.)?([A-Za-z_]\w*)\s*=\s*function\b")
-_INST_FIELD_RE = re.compile(r"^(?:this\.)?([A-Za-z_]\w*)\s*=(?!=)")
+_INST_METHOD_RE = re.compile(r"^(self\.)?([A-Za-z_]\w*)\s*=\s*function\b")
+_INST_FIELD_RE = re.compile(r"^(self\.)?([A-Za-z_]\w*)\s*=(?!=)")
+_VAR_KW_RE = re.compile(r"\bvar\s+")
 
 
 @dataclass
@@ -322,6 +368,53 @@ def scan_function_defs(
     return defs
 
 
+def _collect_var_names(line: str) -> set[str]:
+    """Collect local variable names declared by ``var ...`` on a stripped line."""
+    names: set[str] = set()
+    for m in _VAR_KW_RE.finditer(line):
+        i = m.end()
+        paren = bracket = brace = 0
+        expect_ident = True
+        while i < len(line):
+            c = line[i]
+            if c == ";" and paren == 0 and bracket == 0 and brace == 0:
+                break
+            if c == "(" :
+                paren += 1
+                expect_ident = False
+            elif c == ")":
+                if paren == 0:
+                    break
+                paren -= 1
+            elif c == "[":
+                bracket += 1
+                expect_ident = False
+            elif c == "]":
+                if bracket > 0:
+                    bracket -= 1
+            elif c == "{":
+                brace += 1
+                expect_ident = False
+            elif c == "}":
+                if brace > 0:
+                    brace -= 1
+            elif c == "," and paren == 0 and bracket == 0 and brace == 0:
+                expect_ident = True
+            elif expect_ident and paren == 0 and bracket == 0 and brace == 0:
+                if c in " \t":
+                    i += 1
+                    continue
+                im = _IDENT_RE.match(line, i)
+                if im:
+                    names.add(im.group(0))
+                    i = im.end()
+                    expect_ident = False
+                    continue
+                expect_ident = False
+            i += 1
+    return names
+
+
 def parse_ctor_members(
     stripped: str, d: FunctionDef, line_starts: list[int]
 ) -> list[Member]:
@@ -333,9 +426,12 @@ def parse_ctor_members(
     base_line = bisect.bisect_right(line_starts, d.body_start)
     depth = 0  # brace depth relative to the constructor body; skip nested function bodies
     seen: set[tuple[str, str]] = set()
+    local_vars: set[str] = set()
     for off, raw_line in enumerate(body.split("\n")):
         line = raw_line.strip()
         if depth == 0 and line:
+            if "var" in line:
+                local_vars.update(_collect_var_names(line))
             ln = base_line + off
             found: Member | None = None
             m = _STATIC_RE.match(line)
@@ -353,11 +449,15 @@ def parse_ctor_members(
             else:
                 m = _INST_METHOD_RE.match(line)
                 if m:
-                    found = Member(m.group(1), "instance_method", ln)
+                    has_self, mname = bool(m.group(1)), m.group(2)
+                    if has_self or mname not in local_vars:
+                        found = Member(mname, "instance_method", ln)
                 else:
                     m = _INST_FIELD_RE.match(line)
                     if m:
-                        found = Member(m.group(1), "instance_field", ln)
+                        has_self, fname = bool(m.group(1)), m.group(2)
+                        if has_self or fname not in local_vars:
+                            found = Member(fname, "instance_field", ln)
             if found is not None and (found.name, found.kind) not in seen:
                 seen.add((found.name, found.kind))
                 members.append(found)
@@ -627,89 +727,108 @@ class ProjectIndex:
         return None
 
     def script_kind(self, res: dict) -> str:
-        """Return ``ctor`` if the script's main definition is a constructor."""
+        """Return ``ctor`` if the script defines a matching constructor or only constructors."""
         if res.get("type") != "script":
             return res.get("type", "")
         gml = res["yy_path"].with_suffix(".gml")
         if not gml.exists():
             return "script"
-        for d in self.script_defs(gml):
-            if d.is_constructor and d.name == res["name"]:
-                return "ctor"
+        defs = self.script_defs(gml)
+        if not defs:
+            return "script"
+        if any(d.is_constructor and d.name == res["name"] for d in defs):
+            return "ctor"
+        if all(d.is_constructor for d in defs):
+            return "ctor"
         return "script"
 
     # -- Objects ---------------------------------------------------------------
+    def _parse_object_yy(self, res: dict) -> dict:
+        yy_path = res["yy_path"]
+        obj_dir = yy_path.parent
+        yy = load_yy(yy_path)
+        properties: list[dict] = []
+        for p in yy.get("properties") or []:
+            if isinstance(p, dict):
+                properties.append(
+                    {
+                        "name": p.get("name") or p.get("%Name"),
+                        "type": p.get("varType"),
+                        "value": p.get("value"),
+                    }
+                )
+        events: list[dict] = []
+        assigned: set[str] = set()
+        raw_events = yy.get("eventList") or []
+        for e in raw_events:
+            if not isinstance(e, dict):
+                continue
+            etype = int(e.get("eventType", 0) or 0)
+            enum = int(e.get("eventNum", 0) or 0)
+            collision_obj = _ref_name(e.get("collisionObjectId"))
+            sem, known = event_semantic_name(etype, enum, collision_obj)
+            stem = event_file_stem(etype, enum)
+            fpath = None
+            if etype == 4:
+                # Collision lookup order: Collision_<obj>.gml -> Collision_<num>.gml -> sorted fallback
+                if collision_obj:
+                    cand = obj_dir / f"Collision_{collision_obj}.gml"
+                    if cand.exists() and cand.name not in assigned:
+                        fpath = cand
+                if fpath is None:
+                    cand = obj_dir / f"{stem}.gml"
+                    if cand.exists() and cand.name not in assigned:
+                        fpath = cand
+                if fpath is None:
+                    for cand in sorted(obj_dir.glob("Collision_*.gml")):
+                        if cand.name not in assigned:
+                            fpath = cand
+                            break
+            else:
+                cand = obj_dir / f"{stem}.gml"
+                if cand.exists():
+                    fpath = cand
+            if fpath is not None:
+                assigned.add(fpath.name)
+            events.append(
+                {
+                    "name": sem,
+                    "known": known,
+                    "event_type": etype,
+                    "event_num": enum,
+                    "stem": fpath.stem if fpath else stem,
+                    "file": self.rel(fpath) if fpath else None,
+                    "exists": fpath is not None,
+                    "collision_object": collision_obj,
+                }
+            )
+        yy_parent = yy.get("parent")
+        folder_path = _ref_path(yy_parent)
+        if folder_path and folder_path.lower().endswith(".yyp"):
+            folder_path = None  # root-level asset: parent points at the .yyp itself
+        return {
+            "name": res["name"],
+            "path": self.rel(yy_path),
+            "dir": obj_dir,
+            "folder": compact_folder(folder_path),
+            "folder_name": _ref_name(yy_parent) if folder_path else None,
+            "parent": _ref_name(yy.get("parentObjectId")),
+            "sprite": _ref_name(yy.get("spriteId")),
+            "sprite_mask": _ref_name(yy.get("spriteMaskId")),
+            "visible": bool(yy.get("visible", True)),
+            "persistent": bool(yy.get("persistent", False)),
+            "solid": bool(yy.get("solid", False)),
+            "properties": properties,
+            "events": events,
+        }
+
     def _load_all_objects(self) -> dict[str, dict]:
         out: dict[str, dict] = {}
         yy_mtimes: dict[str, int | None] = {}
         for res in self.resources_of_type("object"):
             yy_path = res["yy_path"]
             yy_mtimes[str(yy_path)] = _mtime_ns(yy_path)
-            obj_dir = yy_path.parent
-            yy = load_yy(yy_path)
-            properties: list[dict] = []
-            for p in yy.get("properties") or []:
-                if isinstance(p, dict):
-                    properties.append(
-                        {
-                            "name": p.get("name") or p.get("%Name"),
-                            "type": p.get("varType"),
-                            "value": p.get("value"),
-                        }
-                    )
-            events: list[dict] = []
-            assigned: set[str] = set()
-            raw_events = yy.get("eventList") or []
-            for e in raw_events:
-                if not isinstance(e, dict):
-                    continue
-                etype = int(e.get("eventType", 0) or 0)
-                enum = int(e.get("eventNum", 0) or 0)
-                collision_obj = _ref_name(e.get("collisionObjectId"))
-                sem, known = event_semantic_name(etype, enum, collision_obj)
-                stem = event_file_stem(etype, enum)
-                fpath = obj_dir / f"{stem}.gml"
-                if not fpath.exists():
-                    fpath = None
-                    if etype == 4:
-                        # Collision files carry an arbitrary suffix; pair them by order.
-                        for cand in sorted(obj_dir.glob("Collision_*.gml")):
-                            if cand.name not in assigned:
-                                fpath = cand
-                                break
-                if fpath is not None:
-                    assigned.add(fpath.name)
-                events.append(
-                    {
-                        "name": sem,
-                        "known": known,
-                        "event_type": etype,
-                        "event_num": enum,
-                        "stem": fpath.stem if fpath else stem,
-                        "file": self.rel(fpath) if fpath else None,
-                        "exists": fpath is not None,
-                        "collision_object": collision_obj,
-                    }
-                )
-            yy_parent = yy.get("parent")
-            folder_path = _ref_path(yy_parent)
-            if folder_path and folder_path.lower().endswith(".yyp"):
-                folder_path = None  # root-level asset: parent points at the .yyp itself
-            out[res["name"]] = {
-                "name": res["name"],
-                "path": self.rel(yy_path),
-                "dir": obj_dir,
-                "folder": compact_folder(folder_path),
-                "folder_name": _ref_name(yy_parent) if folder_path else None,
-                "parent": _ref_name(yy.get("parentObjectId")),
-                "sprite": _ref_name(yy.get("spriteId")),
-                "sprite_mask": _ref_name(yy.get("spriteMaskId")),
-                "visible": bool(yy.get("visible", True)),
-                "persistent": bool(yy.get("persistent", False)),
-                "solid": bool(yy.get("solid", False)),
-                "properties": properties,
-                "events": events,
-            }
+            out[res["name"]] = self._parse_object_yy(res)
         self._obj_yy_mtimes = yy_mtimes
         return out
 
@@ -718,6 +837,20 @@ class ProjectIndex:
             if _mtime_ns(Path(raw_path)) != mtime:
                 return True
         return False
+
+    def object_meta_fast(self, name: str) -> dict:
+        """Load metadata for a single object without parsing every object .yy."""
+        res = self.find_resource(name, "object")
+        if res is None:
+            hits = self.suggest(name, "object")
+            hint = f" (did you mean: {', '.join(hits)})" if hits else ""
+            raise GmkError(f"object '{name}' not found{hint}")
+        yy_path = res["yy_path"]
+        if self._objects is not None:
+            cached = self._objects.get(res["name"])
+            if cached is not None and self._obj_yy_mtimes.get(str(yy_path)) == _mtime_ns(yy_path):
+                return cached
+        return self._parse_object_yy(res)
 
     def object_meta(self, name: str) -> dict:
         self.all_objects()
@@ -761,7 +894,9 @@ class ProjectIndex:
             rel = self.rel(path)
             if rel in skip_files:
                 continue
-            if is_excluded(rel, name, exclude):
+            top = rel.split("/", 1)[0]
+            scanned_name = path.parent.name if top in ("scripts", "objects") else path.stem
+            if is_excluded(rel, scanned_name, exclude):
                 continue
             stripped = self.stripped_gml(path)
             if name not in stripped:

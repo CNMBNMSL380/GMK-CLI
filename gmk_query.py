@@ -174,8 +174,19 @@ def query_script(
     defs = idx.script_defs(gml)
     plain = [d for d in defs if not d.is_constructor]
     ctor_defs = [d for d in defs if d.is_constructor]
-    main_is_ctor = any(d.name == res["name"] for d in ctor_defs)
+    same_name_ctor = any(d.name == res["name"] for d in ctor_defs)
+    main_is_ctor = same_name_ctor or (bool(ctor_defs) and not plain)
     text = idx.read_gml(gml)
+
+    ctor_hint = None
+    if main_is_ctor:
+        if same_name_ctor:
+            ctor_hint = f"this asset is a constructor — use: ctor {res['name']}"
+        elif len(ctor_defs) == 1:
+            ctor_hint = f"this asset is a constructor — use: ctor {ctor_defs[0].name}"
+        else:
+            cands = " | ".join(d.name for d in ctor_defs)
+            ctor_hint = f"this asset only defines constructors — use: ctor {cands}"
 
     functions = [
         {
@@ -213,11 +224,7 @@ def query_script(
         "gml": idx.rel(gml),
         "folder": _folder(yy),
         "is_constructor": main_is_ctor,
-        "hint": (
-            f"this asset is a constructor — use: ctor {res['name']}"
-            if main_is_ctor
-            else None
-        ),
+        "hint": ctor_hint,
         "functions": functions,
         "constructors": constructors,
     }
@@ -243,15 +250,33 @@ def query_ctor(
     if not defs:
         res = idx.find_resource(name, "script")
         if res is not None:
-            raise GmkError(
-                f"ctor '{name}': no constructor definition; '{res['name']}' exists "
-                f"as a script — use: script {res['name']}"
-            )
-        hits = idx.suggest(name, "script")
-        hint = f" (did you mean: {', '.join(hits)})" if hits else ""
-        raise GmkError(f"ctor '{name}' not found{hint}")
+            gml = res["yy_path"].with_suffix(".gml")
+            if gml.exists():
+                sdefs = idx.script_defs(gml)
+                plain = [x for x in sdefs if not x.is_constructor]
+                ctors_in_file = [x for x in sdefs if x.is_constructor]
+                if ctors_in_file and not plain:
+                    if len(ctors_in_file) == 1:
+                        defs = [ctors_in_file[0]]
+                    else:
+                        cands = " | ".join(x.name for x in ctors_in_file)
+                        raise GmkError(
+                            f"ctor '{name}': script asset '{res['name']}' defines multiple "
+                            f"constructors — use: ctor {cands}"
+                        )
+            if not defs:
+                raise GmkError(
+                    f"ctor '{name}': no constructor definition; '{res['name']}' exists "
+                    f"as a script — use: script {res['name']}"
+                )
+        else:
+            hits = idx.suggest(name, "script")
+            hint = f" (did you mean: {', '.join(hits)})" if hits else ""
+            raise GmkError(f"ctor '{name}' not found{hint}")
 
     d = defs[0]
+    parts = d.file.split("/")
+    asset_name = parts[1] if len(parts) >= 3 and parts[0] == "scripts" else None
     ctors = idx.all_ctors()
 
     # lineage (self -> parent -> ...)
@@ -361,6 +386,8 @@ def query_ctor(
         "warnings": warnings,
         "reference_counts": by_kind,
     }
+    if asset_name and asset_name != d.name:
+        result["asset_name"] = asset_name
     _set_refs(result, ref_list, refs, detail, ctor=True)
     return result
 
@@ -380,6 +407,39 @@ def query_object(
     index: ProjectIndex | None = None,
 ) -> dict:
     idx = index if index is not None else discover_project(project_dir)
+    if event is not None:
+        meta = idx.object_meta_fast(name)
+        wkey = normalize_event_key(event)
+        match = None
+        for e in meta["events"]:
+            if normalize_event_key(e["name"]) == wkey or normalize_event_key(e["stem"]) == wkey:
+                match = e
+                break
+        if match is None:
+            avail = ", ".join(
+                e["name"] if e["known"] else f"{e['name']} (unknown)"
+                for e in meta["events"]
+            ) or "(none)"
+            raise GmkError(
+                f"object '{meta['name']}': no event '{event}'; available: {avail}"
+            )
+        if not match["exists"]:
+            raise GmkError(
+                f"object '{meta['name']}': event {match['name']} is listed in .yy but "
+                f"{match['stem']}.gml is missing"
+            )
+        return {
+            "kind": "object",
+            "name": meta["name"],
+            "path": meta["path"],
+            "event_detail": {
+                "name": match["name"],
+                "known": match["known"],
+                "file": match["file"],
+                "source": idx.read_gml(idx.root / match["file"]),
+            },
+        }
+
     meta = idx.object_meta(name)
     objs = idx.all_objects()
 
@@ -511,32 +571,6 @@ def query_object(
         "all_descendants": descendants,
     }
     _set_refs(result, ref_list, refs, detail)
-
-    if event is not None:
-        wkey = normalize_event_key(event)
-        match = None
-        for e in events_out:
-            if normalize_event_key(e["name"]) == wkey or normalize_event_key(e["stem"]) == wkey:
-                match = e
-                break
-        if match is None:
-            avail = ", ".join(
-                e["name"] if e["known"] else f"{e['name']} (unknown)" for e in events_out
-            ) or "(none)"
-            raise GmkError(
-                f"object '{meta['name']}': no event '{event}'; available: {avail}"
-            )
-        if not match["exists"]:
-            raise GmkError(
-                f"object '{meta['name']}': event {match['name']} is listed in .yy but "
-                f"{match['stem']}.gml is missing"
-            )
-        result["event_detail"] = {
-            "name": match["name"],
-            "known": match["known"],
-            "file": match["file"],
-            "source": idx.read_gml(idx.root / match["file"]),
-        }
 
     for e in events_out:
         e.pop("_key", None)
@@ -713,7 +747,7 @@ def search_assets(
         if type_filter is None or type_filter == rtype:
             add(res["name"], rtype, res["path"])
 
-    if type_filter == "ctor":
+    if type_filter in (None, "ctor"):
         # constructors nested in scripts whose name differs from the script asset
         for cname, defs in idx.all_ctors().items():
             if q not in cname.lower():
@@ -862,6 +896,8 @@ def render_script(res: dict, limit: int = 30, refs: bool = False, detail: bool =
 
 def render_ctor(res: dict, limit: int = 30, refs: bool = False, detail: bool = False) -> str:
     lines = [f"ctor {res['name']}"]
+    if res.get("asset_name"):
+        lines.append(f"  asset:     {res['asset_name']} (differs from constructor name)")
     lines.append(f"  defined:   {res['defined']}")
     lines.append(f"  signature: {res['signature']}")
     chain = " -> ".join(res["chain"])
